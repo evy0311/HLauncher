@@ -1,21 +1,20 @@
 """Touch-first Vehicle dashboard for the 720 × 480 radio."""
-from math import cos, radians, sin
-
 from PIL import Image, ImageColor, ImageDraw
 from hlauncher_sdk.fonts import font
 from hlauncher.ui import home_art
-from hlauncher.ui.chrome import BACK_BOUNDS
-from hlauncher.ui.controls import Page
-from hlauncher.ui.home import caption
+from hlauncher.ui.chrome import BACK_BOUNDS, render as chrome
 from hlauncher.vehicle_fields import (
     DIAGNOSTIC_FIELDS, DIAGNOSTIC_KEYS, GROUPS, MINDER_IDS, SERVICE_ITEMS,
-    field_label, unit, visible,
+    field_label, minder_oil_life, unit, visible,
 )
 from diagnostics import fault_codes, record_title
 
 WIDTH, HEIGHT = 720, 480
-TABS = ('Maintenance', 'Health', 'Diagnostics', 'Readings')
-FALLBACK_COLORS = dict(background='#101318', panel='#1b2129', accent='#f4b36a', text='#f3f2ee', muted='#aeb9c6')
+TABS = ('Status', 'Diagnostics')
+# Civic equipment with received indicators in the parked ACC capture. A false
+# bit from a variant-only API is not evidence that this Civic has that feature.
+CIVIC_INDICATORS = ('46', '39', '43', '168', '2', '162', '159', '47', '109', '22')
+FALLBACK_COLORS = dict(background='#101015', panel='#1d1e25', accent='#e7a693', text='#f5f4f6', muted='#b5b4be')
 
 
 def blend(low, high, fraction):
@@ -33,8 +32,10 @@ class Dashboard:
         self.last_point = None
         self.hidden = set()
         self.readings = {}
+        self.requested = None
         self.reports = {}
         self.last_updated = 'No readings yet'
+        self.link = 'Connecting to HondaLink'
         self.colors = {}
         self.layout = 'menu'
         self.oem_color = None
@@ -42,7 +43,10 @@ class Dashboard:
     def update(self, snapshot, hidden, colors, layout, *, oem_color=None):
         self.hidden = set(hidden)
         self.readings = snapshot['readings']
+        requested = snapshot.get('requested_fields')
+        self.requested = set(requested) if requested is not None else None
         self.last_updated = snapshot['last_updated']
+        self.link = snapshot.get('link', 'Connecting to HondaLink')
         self.colors = {**FALLBACK_COLORS, **colors}
         self.oem_color = oem_color
         self.layout = layout
@@ -80,46 +84,39 @@ class Dashboard:
     def render(self):
         colors = self.colors or FALLBACK_COLORS
         self.c = {k: ImageColor.getrgb(v) if isinstance(v, str) else tuple(v) for k, v in colors.items()}
-        self.c['edge'] = blend(self.c['panel'], self.c['text'], .15)
+        self.c['edge'] = blend(self.c['panel'], self.c['text'], .08)
         self.c['raised'] = blend(self.c['panel'], self.c['text'], .08)
         self.actions = []
-        self.oem_page = None
         if self.oem_color:
-            self.c['accent'] = home_art.blend(home_art.accent(self.oem_color), (245, 243, 255), .62)
-            self.c['edge'] = home_art.blend(home_art.accent(self.oem_color), (62, 55, 66), .6)
-            pressed = BACK_BOUNDS if self.down == 'home' and self.inside(BACK_BOUNDS) else None
-            self.oem_page = Page('Vehicle', self.home, self.oem_color, (WIDTH, HEIGHT), pressed=pressed, heading_y=60)
-            self.image, self.d = self.oem_page.image, self.oem_page.draw
-            self.top = 144
-            nav_y = 96
+            self.c['accent'] = home_art.blend(home_art.accent(self.oem_color), self.c['text'], .65)
+            pressed = self.down == 'home' and self.inside(BACK_BOUNDS)
+            self.image = chrome(self.oem_color, child=True, pressed=pressed)
+            self.d = ImageDraw.Draw(self.image)
+            self.d.rectangle((0, 52, 719, 479), fill=self.c['background'])
+            self.top, nav_y = 144, 96
         else:
             self.image = Image.new('RGB', (WIDTH, HEIGHT), self.c['background'])
             self.d = ImageDraw.Draw(self.image)
             bottom = self.layout in ('console', 'dock')
-            self.top = 80 if bottom else 128
-            nav_y = 432 if bottom else 68
+            self.top, nav_y = (80, 432) if bottom else (128, 68)
         self.bottom = self.top + 328
         self.header(nav_y)
-        if self.tab == 0:
-            self.maintenance()
-        elif self.tab == 1:
-            self.health()
-        elif self.tab == 2:
-            self.diagnostics()
+        if self.view == 'guide':
+            self.guide()
+        elif isinstance(self.view, tuple) and self.view[0] == 'services':
+            self.reported_services(self.view[1])
+        elif isinstance(self.view, tuple) and self.view[0] == 'service':
+            self.service_detail(self.view[1])
+        elif self.view == 'warnings':
+            self.fields('warnings', self.indicators(), lambda: self.navigate(), health=True)
+        elif self.tab == 0:
+            self.status()
         else:
-            self.data()
+            self.diagnostics()
         return self.image if self.size == self.image.size else self.image.resize(self.size, Image.Resampling.LANCZOS)
 
     def text(self, x, y, value, size=18, role='text', *, weight=400, width=None, anchor='lm'):
         value = str(value)
-        if self.oem_page and weight >= 500 and role == 'text':
-            label = caption(value, size)
-            while width is not None and label.width > width and value:
-                value = value[:-1]
-                label = caption(value+'…', size)
-            offset = {'lm': 0, 'mm': label.width//2, 'rm': label.width}.get(anchor, 0)
-            self.image.paste(label, (x-offset, y-label.height//2), label)
-            return
         face = font(size, weight)
         if width is not None and self.d.textlength(value, font=face) > width:
             while value and self.d.textlength(value+'…', font=face) > width:
@@ -128,12 +125,7 @@ class Dashboard:
         self.d.text((x, y), value, fill=self.c[role], font=face, anchor=anchor)
 
     def panel(self, box, *, fill='panel', radius=12):
-        if self.oem_page:
-            x, y, right, bottom = box
-            tile = home_art.tile(self.oem_color, right-x, bottom-y, radius=6, control=fill == 'raised')
-            self.image.paste(tile, (x, y), tile)
-        else:
-            self.d.rounded_rectangle(box, radius=radius, fill=self.c[fill], outline=self.c['edge'])
+        self.d.rounded_rectangle(box, radius=radius, fill=self.c[fill], outline=self.c['edge'])
 
     def rule(self, x, y, right):
         self.d.line((x, y, right, y), fill=self.c['edge'])
@@ -145,10 +137,6 @@ class Dashboard:
     def button(self, box, key, label, action, *, selected=False, size=16):
         x, y, right, bottom = box
         pressed = self.hit(box, key, action)
-        if self.oem_page:
-            self.oem_page.pressed = box if pressed else None
-            self.oem_page.button(box, label, action, selected=selected, size=size+3)
-            return
         if selected or pressed:
             self.panel(box, fill='raised', radius=8)
         self.text((x+right)//2, (y+bottom)//2, label, size, weight=500 if selected else 400,
@@ -163,21 +151,24 @@ class Dashboard:
         return 'home'
 
     def header(self, nav_y):
-        if self.oem_page:
+        if self.oem_color:
             self.hit(BACK_BOUNDS, 'home', self.home)
-            self.text(696, 74, f'Last updated · {self.last_updated}', 15, 'muted', anchor='rm')
+            self.text(24, 73, 'Vehicle', 26, weight=500)
+            status_y = 73
         else:
             self.button((24, 12, 104, 56), 'home', '‹  Home', self.home)
-            self.text(116, 34, 'Vehicle', 30, weight=500)
-            self.text(696, 22, 'Last updated', 13, 'muted', anchor='rm')
-            self.text(696, 42, self.last_updated, 16, width=420, anchor='rm')
+            self.text(116, 34, 'Vehicle', 26, weight=500)
+            status_y = 34
             self.rule(24, 60 if nav_y == 68 else 64, 696)
+        if self.readings or self.reports:
+            if self.link != 'Receiving vehicle data':
+                self.text(696, status_y, self.link, 14, 'muted', width=300, anchor='rm')
+        else:
+            self.text(696, status_y, self.link, 16, 'muted', width=325, anchor='rm')
         for i, tab in enumerate(TABS):
-            left = 24 + i*170
-            self.button((left, nav_y, left+162, nav_y+40), ('tab', i), tab,
-                        lambda i=i: self.navigate(tab=i), selected=self.tab == i, size=17)
-            if self.tab == i and not self.oem_page:
-                self.d.rounded_rectangle((left+60, nav_y+36, left+102, nav_y+38), radius=1, fill=self.c['accent'])
+            left = 24 + i*176
+            self.button((left, nav_y, left+164, nav_y+40), ('tab', i), tab,
+                        lambda i=i: self.navigate(tab=i), selected=self.tab == i, size=18)
 
     def has(self, key):
         return visible(key, self.hidden)
@@ -188,8 +179,12 @@ class Dashboard:
     def value(self, key):
         value = self.reading(key)
         if value is None:
-            return 'Waiting'
-        if key == '42' and not 0 <= value <= 100:
+            return ('Not requested' if key.isdecimal() and self.requested is not None
+                    and key not in self.requested else 'Not received')
+        if key in ('42', '72'):
+            percent = minder_oil_life(value)
+            return f'{percent}% (code {value})' if percent is not None else f'Unavailable (code {value})'
+        if key == '77' and value == 1023:
             return 'Unavailable'
         if isinstance(value, bool):
             result = ('On' if value else 'Off')
@@ -200,76 +195,76 @@ class Dashboard:
         suffix = unit(key)
         return result + (f' {suffix}' if suffix else '')
 
-    def dial(self, box):
+    def oil_life(self, box):
         left, top, right, end = box
         self.panel(box)
-        cx, cy, r = (left+right)//2, top+120, 84
-        value = self.reading('42')
-        valid = type(value) in (int, float) and 0 <= value <= 100
-        for tick in range(41):
-            angle = radians(142 + 256*tick/40)
-            length = 10 if tick % 10 == 0 else 6
-            here = [(cx+round(radius*cos(angle)), cy+round(radius*sin(angle))) for radius in (r-length, r)]
-            self.d.line(here, fill=self.c['accent' if valid and 100*tick <= 40*value else 'edge'],
-                        width=3 if tick % 10 == 0 else 2)
-        self.text(cx, cy-6, f'{value:.0f}%' if valid else '—', 60, weight=500, anchor='mm')
-        self.text(cx, cy+39, 'Engine oil life', 16, 'muted', anchor='mm')
-        cluster = self.reading('72')
-        note = 'HondaLink · engine ECU'
-        if not valid and cluster is not None:
-            note = 'Cluster code · ' + self.value('72')
-        elif not valid:
-            note = 'Waiting for oil life' if value is None else 'Oil life unavailable'
+        value = minder_oil_life(self.reading('72'))
+        if value is None:
+            value = minder_oil_life(self.reading('42'))
+        self.text(left+24, top+32, 'Oil life', 20, 'muted')
+        self.text(left+24, top+92, f'{value}%' if value is not None else '—', 56, weight=500)
+        self.d.rounded_rectangle((left+24, top+140, right-24, top+144), radius=2, fill=self.c['edge'])
+        if value:
+            self.d.rounded_rectangle((left+24, top+140, left+24+(right-left-48)*value/100, top+144),
+                                     radius=2, fill=self.c['accent'])
+        note = ''
+        if value is None:
+            note = 'Unavailable' if any(self.reading(k) is not None for k in ('42', '72')) else 'Not received'
         elif value <= 15:
             note = 'Oil life depleted' if value == 0 else 'Service due now' if value <= 5 else 'Service due soon'
-        self.text(cx, end-20, note, 14, 'muted', anchor='mm')
+        if note:
+            self.text(left+24, top+172, note, 16, 'muted', width=right-left-48)
+        codes = ''.join(code for code, ident in MINDER_IDS.items() if self.reading(str(ident)) is True)
+        if codes:
+            self.button((left+24, end-48, right-24, end-8), 'service-codes', f'Service {codes}  ›',
+                        lambda codes=codes: self.navigate(('services', codes)), selected=True, size=16)
 
-    def maintenance(self):
-        if self.view == 'guide':
-            self.guide()
-            return
-        if isinstance(self.view, tuple) and self.view[0] == 'service':
-            self.service_detail(self.view[1])
-            return
-        y = self.top
-        if 'maintenance' in self.hidden:
-            self.empty('Maintenance hidden', 'Change visibility in Settings › Plugins › Vehicle')
-            return
-        oil = self.has('42')
-        if oil:
-            self.dial((24, y, 284, y+232))
-        x = 300 if oil else 24
-        self.panel((x, y, 696, y+232))
-        service_fields = [(code, str(ident)) for code, ident in MINDER_IDS.items() if self.has(str(ident))]
-        readings = [(code, self.reading(field)) for code, field in service_fields]
-        active = [code for code, value in readings if value is True]
-        self.text(x+20, y+24, 'Maintenance Minder', 23, weight=500)
+    def indicators(self):
+        return sorted((key for key in CIVIC_INDICATORS if self.reading(key) is not None),
+                      key=lambda key: self.reading(key) is not True)
+
+    def indicator_summary(self):
+        fields = self.indicators()
+        active = [key for key in fields if self.reading(key) is True]
         if active:
-            for i, code in enumerate(active[:3]):
-                row_y = y+48+i*44
-                self.service_row(x+20, row_y, 676, code)
-            if len(active) > 3:
-                self.text(676, y+186, f'+{len(active)-3} more in code guide', 13, 'muted', anchor='rm')
-        elif not readings or not any(value is not None for _, value in readings):
-            self.text(x+20, y+80, 'Waiting for service codes' if readings else 'Service codes hidden', 21)
-            self.text(x+20, y+113, 'Codes appear when the cluster reports them', 15, 'muted', width=656-x)
-        else:
-            complete = all(value is False for _, value in readings)
-            self.text(x+20, y+80, 'No service codes reported' if complete else 'Service codes incomplete', 20,
-                      width=656-x)
-        self.rule(x+20, y+192, 676)
-        self.button((x+12, y+194, 684, y+230), 'guide', 'Honda service code guide',
-                    lambda: self.navigate('guide'), size=16)
-        self.chevron(669, y+212)
-        quick = [key for key in ('75', '144', '40', '77', '61', '132') if self.has(key)]
-        for i, key in enumerate(quick[:3]):
-            left = 24+i*228
-            self.panel((left, y+248, left+216, y+324))
-            self.text(left+16, y+268, field_label(key), 14, 'muted', width=184)
-            value = self.value(key)
-            if key == '75' and isinstance((odo := self.reading(key)), int):
-                value = f'{odo:,}'
-            self.text(left+16, y+300, value, 23, weight=500, width=184)
+            return f'{len(active)} indicator' + ('s on' if len(active) != 1 else ' on')
+        return 'None on in received data' if fields else 'No indicator data received'
+
+    def status(self):
+        y = self.top
+        oil = self.has('72') or self.has('42')
+        if oil:
+            self.oil_life((24, y, 248, y+232))
+        left = 264 if oil else 24
+        rows = []
+        rpm = self.reading('44')
+        if rpm is not None:
+            rows.append(('Engine', 'Stopped' if rpm == 0 else self.value('44')))
+        if self.reading('40') is not None:
+            rows.append(('Coolant', self.value('40')))
+        brake = self.reading('brake')
+        if brake is not None:
+            rows.append(('Parking brake', 'Engaged' if brake else 'Released'))
+        self.panel((left, y, 696, y+232))
+        if not rows:
+            self.text(left+24, y+112, 'Waiting for vehicle readings', 19, 'muted', width=648-left)
+        for i, (label, value) in enumerate(rows):
+            row_y = y+48+i*64
+            self.text(left+24, row_y, label, 18, 'muted')
+            self.text(672, row_y, value, 22, anchor='rm')
+            if i < len(rows)-1:
+                self.rule(left+24, row_y+28, 672)
+        if 'warnings' not in self.hidden and any(self.has(k) for k in CIVIC_INDICATORS):
+            box = (24, y+248, 696, y+324)
+            pressed = self.hit(box, 'indicators', lambda: self.navigate('warnings', tab=1))
+            self.panel(box, fill='raised' if pressed else 'panel')
+            self.text(48, y+286, 'Indicators', 18, weight=500)
+            active = sum(self.reading(key) is True for key in self.indicators())
+            summary = f'{active} on' if active else 'None on in received data' if self.indicators() else 'Waiting for data'
+            if active and self.reading('44') == 0:
+                summary += ' · engine stopped'
+            self.text(652, y+286, summary, 17, 'muted', anchor='rm', width=432)
+            self.chevron(676, y+288)
 
     def service_row(self, x, y, right, code, *, reported=False):
         box = (x, y, right, y+42)
@@ -283,9 +278,15 @@ class Dashboard:
             self.text(right-24, y+21, 'Reported', 14, 'muted', anchor='rm')
         self.chevron(right-4, y+21)
 
+    def reported_services(self, codes):
+        self.heading(f'Service {codes}', 'Maintenance Minder', lambda: self.navigate())
+        for i, code in enumerate(self.paginate(list(codes), 4)):
+            self.service_row(24, self.top+64+i*48, 696, code)
+        self.pager('reported-codes')
+
     def guide(self):
         y = self.top
-        self.heading('Honda service codes', '2014 Civic Sedan · i-MID', lambda: self.navigate())
+        self.heading('Honda service codes', 'Shown while i-MID Maintenance info is open', lambda: self.navigate())
         reported = [code for code, ident in MINDER_IDS.items() if self.reading(str(ident)) is True]
         codes = reported + [code for code in SERVICE_ITEMS if code not in reported]
         for i, code in enumerate(self.paginate(codes, 5)):
@@ -314,9 +315,10 @@ class Dashboard:
         if code in SERVICE_ITEMS:
             self.text(44, y+264, 'Honda 2014 Civic Sedan Owner’s Manual · p. 359', 14, 'muted')
 
-    def heading(self, title, note, back=None):
+    def heading(self, title, note='', back=None):
         self.text(24, self.top+13, title, 25, weight=500, width=540)
-        self.text(24, self.top+38, note, 14, 'muted', width=540)
+        if note:
+            self.text(24, self.top+38, note, 14, 'muted', width=540)
         if back:
             self.button((592, self.top, 696, self.top+44), 'back', '‹  Back', back, selected=True)
 
@@ -327,11 +329,6 @@ class Dashboard:
 
     def list_row(self, y, key, label, value='', *, action=None, role='muted'):
         box = (24, y, 696, y+44)
-        if self.oem_page and action:
-            box = (24, y, 696, y+40)
-            self.oem_page.pressed = box if self.hit(box, key, action) else None
-            self.oem_page.bar(box, label, action, value=value, size=22)
-            return
         if action:
             pressed = self.hit(box, key, action)
             if pressed:
@@ -356,99 +353,37 @@ class Dashboard:
                             selected=True)
         self.text(360, y+22, f'{self.page+1} / {self.pages}', 15, 'muted', anchor='mm')
 
-    def health(self):
-        if self.view in ('warnings', 'tires'):
-            group = self.view
-            fields = [key for key in GROUPS[group][1] if self.has(key)]
-            if group == 'warnings':
-                fields.sort(key=lambda key: (self.reading(key) is not True, self.reading(key) is None))
-            self.fields(group, fields, lambda: self.navigate(), health=True)
-            return
-        warnings = [key for key in GROUPS['warnings'][1] if self.has(key)]
-        tires = [key for key in GROUPS['tires'][1] if self.has(key)]
-        reported = [(key, self.reading(key)) for key in warnings]
-        active = [key for key, value in reported if value is True]
-        checked = sum(value is not None for _, value in reported)
-        y = self.top
-        if warnings:
-            self.panel((24, y, 696, y+148))
-            self.text(44, y+26, 'Warning indicators', 23, weight=500)
-            if active:
-                self.text(44, y+61, f'{len(active)} reported active', 26, 'accent', weight=500)
-                self.text(44, y+90, ' · '.join(map(field_label, active)), 16, 'muted', width=626)
-            else:
-                self.text(44, y+70, 'No active warnings reported' if checked else 'Waiting for warning data', 23)
-            self.button((44, y+104, 676, y+144), 'warnings', f'View indicators · {checked} of {len(warnings)} reported',
-                        lambda: self.navigate('warnings'), size=16)
-            self.chevron(672, y+124)
-        if tires:
-            top = y+164 if warnings else y
-            self.panel((24, top, 696, top+160))
-            self.text(44, top+26, 'Tires and TPMS', 23, weight=500)
-            pressure = [k for k in ('126', '127', '128', '129') if self.has(k)]
-            for index, key in enumerate(pressure):
-                x = 44+index*156
-                self.text(x, top+62, field_label(key).removesuffix(' pressure'), 15, 'muted')
-                self.text(x, top+91, self.value(key), 20, width=144)
-            if pressure and any(self.reading(key) is not None for key in pressure):
-                self.text(676, top+26, 'Native pressure values', 14, 'muted', anchor='rm')
-            if not pressure:
-                self.text(44, top+76, 'View tire warning indicators', 17, 'muted')
-            self.rule(44, top+116, 676)
-            self.button((44, top+118, 676, top+158), 'tires', 'Tire readings and warnings',
-                        lambda: self.navigate('tires'), size=16)
-            self.chevron(672, top+138)
-        else:
-            fields = [key for key in ('40', '44', '1002', '77', '152', '140') if self.has(key)]
-            if fields:
-                self.powertrain_summary(y+164 if warnings else y, fields[:4])
-            elif not warnings:
-                self.empty('Health readings hidden', 'Change visibility in Settings › Plugins › Vehicle')
-
-    def powertrain_summary(self, y, fields):
-        self.panel((24, y, 696, y+160))
-        self.text(44, y+26, 'Operating readings', 23, weight=500)
-        for i, key in enumerate(fields):
-            x = 44+i*156
-            self.text(x, y+62, field_label(key), 15, 'muted', width=144)
-            self.text(x, y+91, self.value(key), 20, width=144)
-        self.rule(44, y+116, 676)
-        self.button((44, y+118, 676, y+158), 'operating-readings', 'View all readings',
-                    lambda: self.navigate(tab=3), size=16)
-        self.chevron(672, y+138)
-
     def diagnostics(self):
         keys = [(kind, field) for kind, field in DIAGNOSTIC_KEYS.items() if self.has(field)]
         if isinstance(self.view, tuple):
             self.diagnostic_report(*self.view)
             return
-        if not keys:
+        if not keys and not any(self.has(k) for k in CIVIC_INDICATORS):
             self.empty('Diagnostics hidden', 'Change visibility in Settings › Plugins › Vehicle')
             return
-        self.heading('Fault codes and freeze frames', 'Last reports from vehicle modules')
-        for i, (kind, field) in enumerate(keys):
-            y = self.top+64+i*76
-            box = (24, y, 696, y+64)
-            active = self.hit(box, field, lambda kind=kind: self.navigate((kind, 'codes' if kind != 3 else 'raw')))
-            self.panel(box, fill='raised' if active else 'panel')
-            label = DIAGNOSTIC_FIELDS[field]
-            self.text(44, y+20, label, 20, weight=500)
+        self.heading('Diagnostics', 'Reports from the vehicle; missing reports do not mean no faults')
+        entries = [('indicators', 'Warning indicators', self.indicator_summary(),
+                    lambda: self.navigate('warnings'))] if any(self.has(k) for k in CIVIC_INDICATORS) else []
+        for kind, field in keys:
+            label = {'bc-dtc': 'Body trouble codes', 'fc-dtc': 'Powertrain trouble codes',
+                     'freeze': 'Freeze frames'}[field]
+            status = 'Not received'
             if kind in self.reports:
                 records, total, complete = self.reports[kind]
                 codes = fault_codes(kind, records)
                 status = 'Receiving report'
                 if complete:
-                    count = f'{total} record' + ('s' if total != 1 else '')
-                    status = count if kind == 3 else f'{len(codes)} decoded · {count}'
-            else:
-                status = 'Waiting for a report'
-            self.text(44, y+44, status, 15, 'muted')
-            self.chevron(676, y+32)
+                    status = ('Available' if total else 'No records') if kind == 3 else (
+                        f"{len(codes)} code{'s' if len(codes) != 1 else ''} decoded" if codes else 'No codes decoded')
+            entries.append((field, label, status,
+                            lambda kind=kind: self.navigate((kind, 'codes' if kind != 3 else 'raw'))))
+        for i, (key, label, status, action) in enumerate(entries):
+            self.list_row(self.top+64+i*52, key, label, status, action=action)
 
     def diagnostic_report(self, kind, view):
         records, total, complete = self.reports.get(kind, ([], 0, False))
         if kind not in self.reports:
-            note = 'Waiting for a report from this stream'
+            note = 'No report received from this stream'
         elif not complete:
             note = 'Receiving report'
         else:
@@ -486,33 +421,19 @@ class Dashboard:
         label = GROUPS[group][0]
         note = 'Raw values shown where units are unknown'
         if health and group == 'warnings':
-            note = 'Last states reported by the radio'
+            note = ('Engine stopped · some lamps may be on' if self.reading('44') == 0
+                    else 'Reported indicators only; not a complete fault check')
+        if not fields:
+            self.text(32, self.top+100, 'No indicator data received', 20, 'muted')
         self.heading(label, note, back)
+        fields = [key for key in fields if self.reading(key) is not None] + [
+            key for key in fields if self.reading(key) is None]
         for i, key in enumerate(self.paginate(fields, 5)):
             value = self.value(key)
             role = 'text'
             if group in ('warnings', 'tires') and isinstance(self.reading(key), bool):
                 on = self.reading(key)
-                value = 'Active' if on else 'Off'
+                value = 'On' if on else 'Off'
                 role = 'accent' if on else 'muted'
             self.list_row(self.top+52+i*44, key, field_label(key), value, role=role)
         self.pager('fields')
-
-    def data(self):
-        if self.view is not None:
-            group = self.view
-            fields = [key for key in GROUPS[group][1] if self.has(key)]
-            self.fields(group, fields, lambda: self.navigate())
-            return
-        groups = [(key, title, [k for k in fields if self.has(k)]) for key, (title, fields) in GROUPS.items()
-                  if key != 'diagnostics']
-        groups = [(key, title, fields) for key, title, fields in groups if fields]
-        if not groups:
-            self.empty('Readings hidden', 'Change visibility in Settings › Plugins › Vehicle')
-            return
-        self.heading('Vehicle readings', 'All visible HondaLink signals by system')
-        for i, (key, title, fields) in enumerate(self.paginate(groups, 5)):
-            saved = sum(self.reading(key) is not None for key in fields)
-            self.list_row(self.top+52+i*44, key, title, f'{saved} of {len(fields)} recorded',
-                          action=lambda key=key: self.navigate(key))
-        self.pager('groups')

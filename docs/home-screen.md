@@ -8,8 +8,10 @@ Phone-provided projection keeps its full-screen viewport. The global Picture con
 - `hlauncher/ui/home.py` lays out the header, clock, enabled apps and
   Settings, and returns touch regions to the existing input handler.
 - `hlauncher/ui/home_art.py` owns fading mirror reflections, gradient surfaces,
-  fine bevels and themed background illumination. `home_icons.py` draws the
-  original colored source icons, instrument dial, EQ sliders and silver gear.
+  fine bevels and themed background illumination. `home_icons.py` fits the
+  approved white phone, gauge, vehicle side profiles and settings artwork.
+  It also fits the colored projection
+  logos and draws auxiliary glyphs.
   Artwork is cached. Tiles stay still in Home edit mode until dragged.
 - `hlauncher/ui/assets/fonts/` bundles Noto Sans JP at Bold (700) for tile labels,
   with its OFL license and source checksum. Barlow Condensed SemiBold remains
@@ -28,6 +30,21 @@ Icons use an 80-pixel canvas; reflections fade out before captions. Tiles follow
 your finger as you swipe between pages. You can also tap a bar below the tiles
 to change pages. The active page bar is brighter.
 Touch regions scale with the displayed image on other framebuffer dimensions.
+Settings → Appearance → Vehicle Model selects the Vehicle tile artwork. The
+HondaLink startup identity subscription requests `VIN_NO` without opening Vehicle.
+VIN positions 4–6 map FB2/FB4/FB5/FB6 to the sedan and FG3/FG4 to the coupe.
+RM3/RM4 select the 2014 CR-V, RU5/RU6 select the RU-generation HR-V, GE8 selects
+the 2013 Fit and GK5 selects the 2015 Fit. FWD/AWD variants share their model's
+artwork; both Fit generations have distinct silhouettes. The detector recognizes
+Honda SUV manufacturer prefixes as well as the passenger-car prefixes.
+The model and identifying VIN are saved in preferences. A manual model selection
+survives reboots with the same VIN; a different live VIN replaces it with a fresh
+detection. Detect from VIN restores the current detected choice. Before a model
+is saved, missing or unsupported VINs use the sedan. A saved model remains
+available when no VIN arrives, and malformed VINs do not replace it. Model
+selection currently changes only the Home icon, with no change
+to CAN decoding or parking policy.
+
 On a fresh layout, CarPlay appears first, then the remaining enabled plugins and
 Settings. Each page has six slots. Hold a tile to edit Home. Drag tiles into
 empty slots or onto another tile to swap positions. Hold a dragged tile at either
@@ -45,8 +62,11 @@ Settings → Appearance → Background color offers Blue, Red, Green, Amber,
 Purple or Graphite. The migrated screens map these names to the shared stock-style accent palette. All tile gradients, edges, tab
 color and background illumination derive from that accent. Icon colors stay
 consistent when switching themes: CarPlay stays green, Android Auto
-stays blue, and the gauge/EQ retain their instrument colors. There is no Bluetooth
-icon in the header. When enabled under Settings → Appearance → Show clock, the clock follows the
+stays blue when connected; the disconnected phone, gauge, Vehicle and Settings
+icons remain white. The EQ retains its instrument colors. The header has a Wi-Fi icon at the far right, moving left of the optional
+clock. One to four lit signal marks show connected signal strength; an × means
+disconnected, a slash means the radio is off, and ? means telemetry is unavailable.
+Status refreshes about every two seconds without scanning for networks. When enabled under Settings → Appearance → Show clock, the clock follows the
 Pi's configured local timezone and updates once per minute. The OBD dashboard
 refreshes its own cached header when the minute changes.
 
@@ -64,7 +84,7 @@ automatically or expose them over the network.
 ## Projection connection pages
 
 CarPlay and Android Auto use the same `ui/chrome.py` header as Home, including
-its author credit and minute-updating clock. The top-left tab shows a back arrow
+its Wi-Fi status and minute-updating clock. The top-left tab shows a back arrow
 on child pages; its scaled touch target returns directly to Home.
 `ui/projection.py` renders each source's connection/status page using its
 original colored icon, fading reflection, themed background and illuminated
@@ -85,7 +105,7 @@ The clock updates while this page is open. All child settings and diagnostics sc
 
 ## Audio and OBD pages
 
-The Audio settings page shows Coming soon. The bundled OBD dashboard shares
+The Audio settings page provides the equalizer and saved presets. The bundled OBD dashboard shares
 the UI artwork and typography and uses vehicle data from HondaLink. Missing or disconnected readings
 remain unavailable, and the dashboard caches its header until the minute or
 pressed state changes.
@@ -119,17 +139,18 @@ setup is a separate child flow and Back returns to the wizard's Network step.
 
 The Wi-Fi menu shows the Pi's current LAN setup address and opens Wi-Fi power,
 setup hotspot and SSH access. The hotspot
-page shows the device password, which also signs in to the web setup page.
+page shows the Wi-Fi password and recovery address. The web page opens without a login.
 The radio has a separate SSH access page. NetworkManager sampling happens
-in the recovery worker, not in the UI/audio loop. The authenticated recovery
+in the recovery worker, not in the UI/audio loop. The recovery
 website shares the theme and separates Wi-Fi, local update, pairing and support.
 Storage restart is offered only after the protection job has completed.
 
 
 ## Settings categories and early welcome
 
-Settings uses two columns of rectangular category bars: Plugins, Appearance,
-About, Startup, System and Audio. About shows the project logo, version, creator,
+Settings uses two columns of rectangular category bars: Plugins / About,
+Audio / Startup, and Appearance / System. Diagnostics lives under System → Debug
+(enable Debug mode in System to show the menu). About shows the project logo, version, creator,
 GitHub address and the Legal info button. Child lists use the shared horizontal
 color wash with inset values or Off/On controls. Appearance contains background
 color, clock visibility and global Picture controls; individual plugin pages contain their enable switch and plugin options
@@ -155,3 +176,9 @@ color. The saved hex color is used by launcher pages, boot welcome, projection
 shell, OBD dashboard and recovery website. Icon and text colors are unchanged.
 First-run setup never shows Exit, including after returning from the picker;
 Exit is available only when completed setup is reopened from Settings.
+
+
+The active theme also colors launcher controls and dialogs, the parked screen,
+Vehicle and the bundled projection connection pages. Once CarPlay or Android
+Auto is connected, the phone draws its own interface. The projection
+day/night settings still apply there.

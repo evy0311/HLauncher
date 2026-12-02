@@ -45,19 +45,18 @@ def render(rows, back, *, theme='Red', size=(720,480), clock=None,
     if banner:
         text=str(banner);font=interface_font(14)
         while text and d.textlength(text,font=font)>430:text=text[:-1]
-        d.text((696,452),text,font=font,fill='#efbd82',anchor='rt')
+        d.text((696,452),text,font=font,fill='#b8bbc2',anchor='rt')
     if size!=(720,480):image=image.resize(size,Image.Resampling.LANCZOS)
     return Frame(image,actions,0)
 
 
 def categories(launcher):
     return [Row('Plugins','',launcher.plugin_settings),
-            Row('Appearance','',launcher.appearance_settings),
             Row('About','',launcher.about_settings),
+            Row('Audio','',launcher.audio_page),
             Row('Startup','',launcher.startup_settings),
-            Row('System','',launcher.system_settings),
-            Row('Audio','',launcher.audio_coming_soon),
-            Row('Diagnostics','',launcher.diagnostics_menu)]
+            Row('Appearance','',launcher.appearance_settings),
+            Row('System','',launcher.system_settings)]
 
 
 def draw_launcher(launcher):

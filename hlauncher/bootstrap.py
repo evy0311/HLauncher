@@ -15,6 +15,8 @@ class BootstrapLauncher:
         self.event, self.protocols = event, protocols
         self.state = state or SetupState()
         self.factory = factory
+        from .config import Preferences
+        self.vehicle_preferences = Preferences()
         self.ui = None
         self.inputs = QuietInputs()
         self.session = {}
@@ -58,11 +60,19 @@ class BootstrapLauncher:
     def launch(self, app_id): return self.open().launch(app_id)
 
     def vehicle_scope(self):
-        if self.ui is None:return 'off'
+        prefs = getattr(self.ui, 'prefs', None) if self.ui is not None else getattr(self, 'vehicle_preferences', None)
+        if prefs is not None and prefs.data.get('vehicle_firmware_probe') is True:
+            return 'firmware'
+        if self.ui is None:return 'identity'
         if self.ui.mode=='protocol_tests' and self.ui.protocol_page==1:return 'diagnostics'
         from .projection import PROJECTIONS
         host = self.ui.host
         if self.ui.mode == 'plugin' and host.active == 'vehicle':
+            return 'vehicle'
+        if (self.ui.mode == 'parked_plugin' and self.ui.locked_plugin == 'vehicle'
+                and self.protocols.parked_setup_readings()[1] is True):
+            # A full stream includes speed. Keep its retries running while the
+            # worker is blocked waiting for that speed confirmation.
             return 'vehicle'
         illumination = any(ident in PROJECTIONS and getattr(worker.manifest, 'bundled', False) and
                            self.ui.prefs.auto_night(ident)
@@ -70,18 +80,19 @@ class BootstrapLauncher:
         gauges = self.ui.mode == 'plugin' and host.active == 'obd'
         android = getattr(host, 'workers', {}).get('android-auto')
         carplay = getattr(host, 'workers', {}).get('carplay')
-        # Keep speed sampled on Home so opening Settings can use a live reading.
+        # Keep speed sampled on Home and the connection page for Settings gating.
         parking = self.ui.mode == 'parking_status'
         from .catalog import PARKING_CAPABILITY
         plugin_parking = any(PARKING_CAPABILITY in worker.manifest.capabilities
                              for worker in getattr(host, 'workers', {}).copy().values())
-        driving = (parking or plugin_parking or self.ui.mode == 'home' or getattr(self.ui, 'parked_only_screen', False)
+        driving = (parking or plugin_parking or self.ui.mode in ('home', 'phone_projection') or getattr(self.ui, 'parked_only_screen', False)
                    or (android is not None and getattr(android.manifest, 'bundled', False))
                    or getattr(carplay, 'car_gps', False))
         gps = any(getattr(worker, 'car_gps', False) for worker in getattr(host, 'workers', {}).copy().values())
         return '_'.join(name for enabled, name in (
             (gauges, 'gauges'), (illumination, 'illumination'), (driving, 'driving'), (gps, 'gps'),
             (parking, 'parking'),
+            (True, 'identity'),
         ) if enabled) or 'off'
 
     def queue_display_test(self, action):
@@ -130,10 +141,12 @@ class BootstrapLauncher:
         from .ui.first_boot import render
         from .config import Preferences
         from sdk.hlauncher_sdk.theme import dither_rgb565
+        from .themes import Themes
         paired=bool(self.state.peer)
         prefs=Preferences(self.state.folder/'settings.json')
         self.splash.image(dither_rgb565(render(self.state.credentials(),paired,
-            prefs.data['tile_color'],(self.splash.w,self.splash.h),show_clock=prefs.data['show_clock'])))
+            prefs.data['tile_color'],(self.splash.w,self.splash.h),show_clock=prefs.data['show_clock'],
+            layout_theme=Themes(prefs.path.parent).get(prefs.data['layout_theme']))))
         self.splash_key=(paired,time.strftime('%Y-%m-%d %H:%M'))
 
     def prepare(self):

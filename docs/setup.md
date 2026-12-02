@@ -123,7 +123,9 @@ data from the factory radio.
 For a source install, build the Android Auto engine with
 `sudo bash scripts/install_android_auto.sh`, then connect an Android phone
 directly to the Pi USB port. Android Auto bridges radio microphone capture, and
-its extended telephony and media status services are opt-in. End-to-end behavior
+call status, telephony audio and media status are enabled by default. Android
+Auto through a compatible Carlinkit dongle uses the CarPlay plugin with the same
+shared radio integration. End-to-end behavior
 depends on the phone and radio. [Android Auto guide](../plugins/android-auto/README.md)
 · [Plugin installation and development](plugins.md)
 
@@ -163,8 +165,9 @@ The BlueZ workaround is `/etc/systemd/system/bluetooth.service.d/90-hlauncher.co
 
 ### Audio & EQ settings
 
-See [audio output and PipeWire EQ](audio.md) for Settings → Audio & EQ and the
-12-band controls and Flat/EDM Bass presets. Main media output is fixed to HDMI; old Bluetooth output
+See [audio output and PipeWire EQ](audio.md) for Settings → Audio and the
+12-band controls, shown six at a time, with Flat, Bass lift, Vocal clarity and
+Softer treble presets. Main media output is fixed to HDMI; old Bluetooth output
 preferences and environment overrides are ignored. The page has no output
 selector or test-tone controls. Bluetooth continues carrying HondaLink control
 and the existing hands-free profiles.

@@ -9,8 +9,9 @@ from .scroll_list import Row,draw as draw_rows
 
 
 def menu(ui):
-    p = page_for(ui, 'Diagnostics', ui.settings)
+    p = page_for(ui, 'Diagnostics', ui.debug_tools)
     p.bar((24, 128, 696, 184), 'Parking Status', ui.open_parking_status)
+    p.bar((24, 204, 696, 260), 'System diagnostics', ui.system_diagnostics)
     present(ui, p)
 
 
@@ -28,11 +29,11 @@ PARKING_LABELS = {
 
 def parking_status(ui):
     p = Page('Parking Status', None, ui.prefs.data['tile_color'], (ui.fb.w, ui.fb.h),
-             ui.pressed_box, show_clock=ui.prefs.data['show_clock'])
+             ui.pressed_box, show_clock=ui.prefs.data['show_clock'], layout_theme=getattr(ui, 'layout_theme', None))
     p.button((632, 62, 696, 108), '×', ui.close_parking_status, secondary=True)
     data = ui.protocols.parking_snapshot()
     link = 'Connected' if data['connected'] else 'Disconnected'
-    gate = 'Parked confirmed' if data['parked'] else 'Parked unconfirmed'
+    gate = ('Parked assumed' if data['assumed_parked'] else 'Parked confirmed') if data['parked'] else 'Not parked'
     p.text((24, 113), f'HondaLink: {link}  ·  {gate}', 16, fill='#efedf6')
     if data['brake_only']:
         p.text((696, 115), 'Using parking brake only', 13, anchor='rt')
@@ -72,7 +73,7 @@ def parking_status(ui):
 
 
 def system(ui):
-    p=page_for(ui,'Diagnostics',ui.system_settings)
+    p=page_for(ui,'Diagnostics',ui.diagnostics_menu)
     p.button((556,64,696,108),'Shut down',ui.shutdown_page,size=18,secondary=True)
     system,revision,report=ui.diagnostics.snapshot();ui.diagnostic_revision=revision
     runtime=ui.diagnostic_runtime()
@@ -99,7 +100,7 @@ def system(ui):
     for i,row in enumerate(rows):p.info(176+i*34,*row)
     p.button((24,404,224,448),'Save report',lambda:ui.diagnostics.save_report(ui.diagnostic_runtime()),size=18)
     p.button((240,404,440,448),'HondaLink',ui.protocol_tests,size=18)
-    p.button((456,404,696,448),'Hardware tests',ui.debug_tools,size=18)
+    p.button((456,404,696,448),'Debug menu',ui.debug_tools,size=18)
     p.notice(report,460)
     present(ui,p)
 
@@ -107,9 +108,9 @@ def system(ui):
 def protocols(ui):
     p=page_for(ui,'HondaLink diagnostics',ui.system_diagnostics)
     s=ui.protocols.snapshot()
-    for i,title in enumerate(('Connection','Vehicle data','Calls / mic','Traffic','Integration')):
-        x=24+i*136
-        p.button((x,112,x+128,156),title,lambda i=i:ui.protocol_tab(i),selected=i==ui.protocol_page,size=16)
+    for i,title in enumerate(('Connection','Vehicle data','Calls / mic','Traffic','Integration','Steering')):
+        x=24+i*112
+        p.button((x,112,x+106,156),title,lambda i=i:ui.protocol_tab(i),selected=i==ui.protocol_page,size=15)
     if ui.protocol_page==0:
         rows=[('HondaLink','Connected' if s['connected'] else 'Waiting for radio'),
               ('Authentication','Verified' if ui.host.session.get('authenticated') else 'Waiting'),
@@ -134,6 +135,9 @@ def protocols(ui):
         for i,row in enumerate(rows):p.info(176+i*34,*row)
         p.text((24,320),'Voice output',16)
         p.button((252,312,696,356),'Hands-free' if ui.voice_audio.output=='sco' else 'HDMI',ui.toggle_voice_output,size=18)
+    elif ui.protocol_page==5:
+        from .steering import draw
+        draw(ui,p,s)
     elif ui.protocol_page==4:
         from .integration import draw
         draw(ui,p,s)
@@ -144,26 +148,28 @@ def protocols(ui):
     p.text((24,366),p.fit(f"{s['status']} · {s['saved']} saved · {s['dropped']} dropped",672,14),14)
     if s['last_marker']:p.text((24,386),p.fit('Marked: '+s['last_marker'],672,13),13)
     p.button((24,412,240,456),'Stop recording' if s['recording'] else 'Start recording',ui.toggle_protocol_capture,size=18)
-    p.button((252,412,456,456),'Mark test step',ui.mark_protocol_step,size=18)
-    p.button((468,412,696,456),'Test Siri' if ui.protocol_page==2 else 'Hardware tests',
-             (lambda:ui.test_radio_button('voice_assistant')) if ui.protocol_page==2 else ui.debug_tools,size=18)
+    p.button((252,412,456,456),'Mark key test' if ui.protocol_page==5 else 'Mark test step',
+             ui.mark_steering_test if ui.protocol_page==5 else ui.mark_protocol_step,size=18)
+    p.button((468,412,696,456),'Test Siri' if ui.protocol_page==2 else 'Clear view' if ui.protocol_page==5 else 'Debug menu',
+             (lambda:ui.test_radio_button('voice_assistant')) if ui.protocol_page==2 else ui.clear_steering_test if ui.protocol_page==5 else ui.debug_tools,size=18)
     present(ui,p)
 
 
 def hardware(ui):
     kind=ui.mode.removeprefix('debug_')
-    p=page_for(ui,{'menu':'Hardware tests','audio':'Audio test','colors':'Video colors','inputs':'Radio buttons','volume':'Radio volume'}.get(kind,kind),
-               ui.system_diagnostics if kind=='menu' else ui.debug_tools)
+    p=page_for(ui,{'menu':'Debug','audio':'Audio test','colors':'Video colors','inputs':'Radio buttons','volume':'Radio volume'}.get(kind,kind),
+               ui.system_settings if kind=='menu' else ui.debug_tools)
     if kind=='menu':
-        draw_rows(ui,p,[Row(title,lambda target=target:ui.debug_tools(target)) for title,target in
+        draw_rows(ui,p,[Row('Diagnostics',ui.diagnostics_menu)]+[Row(title,lambda target=target:ui.debug_tools(target)) for title,target in
                         (('Audio','audio'),('Video colors','colors'),('Radio buttons','inputs'),('Radio volume (experimental)','volume'))]+[
-                            Row('HondaLink vehicle data',lambda:(ui.protocol_tab(1),ui.protocol_tests()))])
+                            Row('HondaLink vehicle data',lambda:(ui.protocol_tab(1),ui.protocol_tests())),
+                            Row('Steering diagnostics',lambda:(ui.protocol_tab(5),ui.protocol_tests()))])
     elif kind=='audio':
         p.text((24,128),'Play a one-second tone through HDMI',19)
         for i,label in enumerate(('Left','Right','Stereo')):
             x=24+i*228;p.button((x,184,x+216,244),label,lambda label=label:ui.tone_test.start(label),size=23)
         p.button((24,280,240,324),'Stop',ui.tone_test.stop,secondary=True,size=22)
-        p.notice(ui.tone_test.error or ('Playing '+ui.tone_test.channel if ui.tone_test.until else 'Ready'),360)
+        p.notice(ui.tone_test.error or ('Playing '+ui.tone_test.channel if ui.tone_test.until else ''),360)
     elif kind=='volume':
         p.text((24,128),'Native radio volume · experimental',23)
         p.text((24,170),'One press and release per tap. No automatic repeats.',17)
@@ -196,7 +202,6 @@ def hardware(ui):
                 result=max((getattr(ui.host,'button_results',{}).get(key,{}) for key in keys),key=lambda v:v.get('sequence',0))
                 p.text((x+12,y+58),p.fit(result.get('result','No command yet'),192,12),12)
                 p.button((x+8,y+80,x+208,y+124),'Test '+label,lambda name=name:ui.test_radio_button(name),size=16)
-            p.text((24,452),'RX counts radio inputs · Test sends a command to the phone',14)
         else:
             p.info(176,'Track controls',ui.inputs.control_status.get('avrcp','Starting'))
             p.info(212,'Phone / voice',ui.inputs.control_status.get('hfp','Starting'))

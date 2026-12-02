@@ -12,6 +12,7 @@ from .config import STATE_DIR
 from .protocol.vehicle_can import DRIVING_API_IDS, PARKING_DIAGNOSTIC_API_IDS, SCOPED_API_IDS
 from .vehicle_last_known import VehicleLastKnown
 from .vehicle_protocol import VehicleTraffic
+from .steering_diagnostics import SteeringDiagnostics
 
 NAMES = {0x01:'Session',0x09:'App information',0x11:'Connection status',0x43:'Touch',
          0x51:'Keyboard status',0x61:'Radio status',0x62:'Status request',0x63:'Status',0xb1:'Device information',
@@ -35,10 +36,18 @@ class ProtocolDiagnostics:
         self.recent=deque(maxlen=12);self.voice={};self.mic={};self.connected=False
         self.last_marker='';self.sequence=0
         self.vehicle=VehicleTraffic()
+        self.vehicle_feed_at = None
+        self.vehicle_feed_capable = {}
         self.last_reported_speed = None
         self.last_reported_speed_at = None
         self.last_reported_speed_session = None
+        # The parking gate starts permissive and retains each last known input.
+        # A telemetry gap or reconnect must not erase observed motion/brake release.
+        self.parking_speed = None
+        self.parking_brake = None
         self.last_vehicle = VehicleLastKnown(vehicle_path)
+        self.live_vin = None
+        self.steering = SteeringDiagnostics()
         self.app_keys = deque(maxlen=6)
         self.display_trials = deque(maxlen=4)
 
@@ -51,6 +60,7 @@ class ProtocolDiagnostics:
                    monotonic=time.monotonic())
         with self.lock:
             self.sequence+=1;event['capture_sequence']=self.sequence
+            self.steering.observe(event)
             self.counts[state]+=1;self.revision+=1
             self.vehicle.observe_can(event)
             if state=='iap_ea_protocol':self.advertised.add(str(item.get('name',''))[:160])
@@ -65,17 +75,24 @@ class ProtocolDiagnostics:
                 valid_speeds = [speed for speed in speeds if 0 <= speed <= 400]
                 if valid_speeds:
                     self.last_reported_speed = max(valid_speeds)
+                    self.parking_speed = self.last_reported_speed
                     self.last_reported_speed_at = event['monotonic']
                     self.last_reported_speed_session = event['session']
+            if state == 'honda_radio_status' and self.connected:
+                brake = event.get('parking_brake_engaged')
+                if type(brake) is bool:
+                    self.parking_brake = brake
             speed_session_closed = (state == 'iap_data_session_closed'
                                     or (state == 'honda_can_authorization' and not event.get('authorized')))
             if speed_session_closed and item.get('session') in (None, self.last_reported_speed_session):
                 self.last_reported_speed_at = None
             if state=='connected' and str(item.get('uuid','')).endswith('cafe'):
                 self.connected = True
+                self.live_vin = None
                 self.last_vehicle.select_device(item.get('device'))
             if state in ('closed','released') and str(item.get('uuid','')).endswith('cafe'):
                 self.connected=False;self.sessions.clear();self.vehicle.clear()
+                self.live_vin = None
                 self.last_reported_speed = None
                 self.last_reported_speed_at = self.last_reported_speed_session = None
                 self.last_vehicle.flush_requested = True
@@ -85,6 +102,16 @@ class ProtocolDiagnostics:
             if state=='honda_app_disconnect_received':
                 self.vehicle.clear()
                 self.last_reported_speed_at = None
+            if state == 'honda_can_authorization':
+                if event.get('authorized'):
+                    self.vehicle_feed_capable[event.get('session')] = bool(event.get('can_capable'))
+                else:
+                    self.vehicle_feed_capable.pop(event.get('session'), None)
+            if state == 'iap_data_session_closed':
+                self.vehicle_feed_capable.pop(event.get('session'), None)
+            if state in ('iap_remote_reset', 'honda_app_disconnect_received') or not self.connected:
+                self.vehicle_feed_capable.clear()
+                self.vehicle_feed_at = None
             self.remember_vehicle(event)
             if state=='honda_display_test_result':
                 self.display_trials.appendleft(dict(event))
@@ -154,6 +181,7 @@ class ProtocolDiagnostics:
                 messages=[dict(v) for v in self.messages.values()],recent=list(self.recent),
                 voice=dict(self.voice),mic=dict(self.mic),last_marker=self.last_marker,
                 app_keys=list(self.app_keys),display_trials=list(self.display_trials),
+                steering=self.steering.snapshot(),
                 vehicle_status=dict(self.vehicle.status),vehicle_changes=self.vehicle.changes,
                 vehicle_readings=self.vehicle.snapshot_readings(),
                 vehicle_gps=self.vehicle.snapshot_gps(),
@@ -161,17 +189,30 @@ class ProtocolDiagnostics:
                 vehicle_can_records=self.vehicle.snapshot_can_records(),
                 vehicle_subscription=dict(self.vehicle.subscription))
 
+    def clear_steering(self):
+        with self.lock:
+            self.steering.clear()
+            self.revision += 1
+
     def remember_vehicle(self, event):
         state = event['state']
         saved = self.last_vehicle
-        active = self.vehicle.subscription.get('scope') == 'vehicle'
         now = event['monotonic']
-        if state == 'honda_can_data' and active and self.connected and event.get('scope') == 'vehicle':
-            if event['data_type']:
+        # Every consumer contributes real readings to the per-radio history.
+        # Otherwise Gauges/diagnostics data disappears when Vehicle is opened
+        # and its new subscription clears the live cache.
+        if state == 'honda_can_data' and self.connected:
+            if event.get('data_type', 0) == 0:
+                identity = self.vehicle_identity_from(event)
+                if 'vin' in identity:
+                    self.live_vin = identity['vin']
+                readings = self.vehicle_readings_from(event)
+                if readings.keys() - {'vin', 'head-unit'}:
+                    self.vehicle_feed_at = now
+                saved.update(readings, now)
+            elif event.get('data_type') in (1, 2, 3):
                 saved.update_report(event['data_type'], event['records'], now)
-            else:
-                saved.update(self.vehicle_readings_from(event), now)
-        elif state == 'honda_radio_status' and active and self.connected:
+        elif state == 'honda_radio_status' and self.connected:
             saved.update({'brake': event['parking_brake_engaged']}, now)
         elif ((state == 'honda_can_subscription_queued' and event.get('scope') != 'vehicle') or
               state in ('iap_data_session_closed', 'iap_remote_reset', 'honda_app_disconnect_received')):
@@ -184,6 +225,19 @@ class ProtocolDiagnostics:
         readings = {str(row['api_id']): row['value']
                     for row in self.vehicle.signals.snapshot(now, SCOPED_API_IDS['vehicle'])
                     if row['received'] and row['at'] == now}
+        readings.update(self.vehicle_identity_from(event))
+        gps = self.vehicle.gps
+        if gps.get('at') == now and gps['fix'] is not None:
+            readings['latitude'], readings['longitude'] = gps['fix']
+        return readings
+
+    def vehicle_vin(self, *, live=False):
+        with self.lock:
+            return self.live_vin if live else self.last_vehicle.readings.get('vin')
+
+    @staticmethod
+    def vehicle_identity_from(event):
+        readings = {}
         identity = {0x99f00006: 'head-unit', 0x99f00007: 'vin'}
         for record in event['records']:
             if label := identity.get(record['can_id']):
@@ -191,15 +245,30 @@ class ProtocolDiagnostics:
                 value = raw.rstrip(b'\x00').decode('ascii', errors='replace')
                 if value:
                     readings[label] = value if value.isascii() and value.isprintable() else raw.hex().upper()
-        gps = self.vehicle.gps
-        if gps.get('at') == now and gps['fix'] is not None:
-            readings['latitude'], readings['longitude'] = gps['fix']
         return readings
 
     def vehicle_plugin_snapshot(self, now):
         with self.lock:
             saved = self.last_vehicle
-            snapshot = dict(last_updated=saved.updated_text(now), readings=dict(saved.readings))
+            subscription = self.vehicle.subscription
+            status = subscription.get('status') if subscription.get('scope') == 'vehicle' else None
+            if not self.connected:
+                link = 'Radio disconnected'
+            elif self.vehicle_feed_at is not None and now - self.vehicle_feed_at <= 3:
+                link = 'Receiving vehicle data'
+            elif status in ('rejected', 'Settings rejected', 'Transport rejected'):
+                link = 'Radio rejected the request'
+            elif status in ('Accepted; no data', 'No settings reply', 'No transport ACK', 'Receiving'):
+                link = 'No recent data from the radio'
+            elif self.vehicle_feed_capable and not any(self.vehicle_feed_capable.values()):
+                link = 'Radio did not offer vehicle data'
+            elif status is None:
+                link = 'Connecting to HondaLink'
+            else:
+                link = 'Requesting vehicle data'
+            requested = subscription.get('api_ids') if subscription.get('scope') == 'vehicle' else None
+            snapshot = dict(last_updated=saved.updated_text(now), readings=dict(saved.readings), link=link,
+                            requested_fields=list(map(str, requested)) if requested is not None else None)
             return snapshot, saved.report_revision, saved.report_view()
 
     def save_last_vehicle(self, *, force=False):
@@ -260,12 +329,12 @@ class ProtocolDiagnostics:
         return state
 
     def parked_for_setup(self, now=None):
-        """Use the radio brake when speed is missing, with reported motion taking priority."""
+        """Allow missing inputs; retain reported blockers until corrected by the radio."""
         speed, brake = self.parked_setup_readings(now)
-        return brake is True and speed in (None, 0)
+        return brake is not False and speed in (None, 0)
 
     def plugin_parking_state(self, now=None):
-        """Publish only live readings and the stricter parked check for plugins."""
+        """Keep plugin telemetry live while sharing Settings' retained parking gate."""
         now = time.monotonic() if now is None else now
         with self.lock:
             speed = brake = None
@@ -276,7 +345,7 @@ class ProtocolDiagnostics:
                 if at is not None and 0 <= now - at < SPEED_MAX_AGE:
                     speed = self.last_reported_speed
             return dict(connected=self.connected, speed_kph=speed, parking_brake=brake,
-                        safely_parked=speed == 0 and brake is True)
+                        safely_parked=self.parked_for_setup(now))
 
     def _setup_brake(self, now):
         brake = self.vehicle.status
@@ -286,15 +355,9 @@ class ProtocolDiagnostics:
         return None
 
     def parked_setup_readings(self, now=None):
-        now = time.monotonic() if now is None else now
+        """Last reported gate inputs, independent of telemetry freshness or connection."""
         with self.lock:
-            if not self.connected:
-                return None, None
-            speed, _ = self.projection_speed(now)
-            # Losing the speed feed or changing subscriptions must not erase reported motion.
-            if self.last_reported_speed:
-                speed = self.last_reported_speed
-            return speed, self._setup_brake(now)
+            return self.parking_speed, self.parking_brake
 
     def parking_snapshot(self, now=None):
         """Read the gate and candidate signals together for the support screen."""
@@ -303,6 +366,7 @@ class ProtocolDiagnostics:
             brake = self.vehicle.status
             speed, engaged = self.parked_setup_readings(now)
             return dict(connected=self.connected, parked=self.parked_for_setup(now),
+                        assumed_parked=speed is None or engaged is None,
                         brake_only=engaged is True and speed is None,
                         radio_brake=brake.get('parking_brake_engaged'),
                         radio_flags=brake.get('flags'),

@@ -79,7 +79,7 @@ def safety_agreement_text(launcher, page, *, top, bottom, include_notice=False):
 def draw_safety_notice(launcher):
     page = Page('Safety notice', None, launcher.prefs.data['tile_color'],
                 (launcher.fb.w, launcher.fb.h), launcher.pressed_box,
-                heading_y=88, show_clock=launcher.prefs.data['show_clock'])
+                heading_y=88, show_clock=launcher.prefs.data['show_clock'], layout_theme=getattr(launcher, 'layout_theme', None))
     page.button((24, 408, 240, 460), 'Cancel', launcher.recovery_page, secondary=True)
     reviewed = safety_agreement_text(launcher, page, top=128, bottom=378, include_notice=True)
     if launcher.banner:
@@ -102,15 +102,25 @@ def draw_launcher(launcher):
               (lambda:launcher.setup_next(-1)) if step else (launcher.exit_setup if can_exit else None),
               launcher.prefs.data['tile_color'],(launcher.fb.w,launcher.fb.h),
               launcher.pressed_box if launcher.press is not None else None,
-              detail='' if can_exit else f'{step+1} / {len(STEPS)}',heading_y=88,show_clock=launcher.prefs.data['show_clock'])
+              detail='' if can_exit else f'{step+1} / {len(STEPS)}',heading_y=88,show_clock=launcher.prefs.data['show_clock'], layout_theme=getattr(launcher, 'layout_theme', None))
     if can_exit:
         page.text((548,104),f'{step+1} / {len(STEPS)}',16,anchor='rm')
         page.button((568,80,696,124),'Exit',launcher.exit_setup,size=20,secondary=True)
     if step==0:
         welcome(page)
     elif step in (1,2):
-        choices=sorted(launcher.manifests.values(),key=lambda m:m.name)
-        if step==2:choices=[None]+[m for m in choices if launcher.prefs.enabled(m)]
+        from dataclasses import replace
+        choices=sorted(launcher.manifests.values(),key=lambda m:m.id != 'carplay')
+        grouped=[]
+        projection=False
+        for manifest in choices:
+            if manifest.id in ('carplay', 'android-auto'):
+                if projection:continue
+                projection=True
+                manifest=replace(manifest,name='Phone Projection')
+            grouped.append(manifest)
+        choices=grouped
+        if step==2:choices=[None]+launcher.home_manifests()
         per_page=3 if step==1 else 4
         total=max(1,math.ceil(len(choices)/per_page))
         launcher.setup_list_page=min(launcher.setup_list_page,total-1)
@@ -118,13 +128,22 @@ def draw_launcher(launcher):
             pid=m.id if m else None
             selected=launcher.prefs.enabled(m) if step==1 else launcher.prefs.data['default_plugin']==pid
             callback=launcher.wizard.plugin if step==1 else launcher.wizard.default
-            action=lambda pid=pid,callback=callback:launcher.setup_action(callback,pid)
+            if step == 1 and pid in ('carplay', 'android-auto'):
+                selected=any(launcher.prefs.enabled(launcher.manifests[ident]) for ident in ('carplay','android-auto') if ident in launcher.manifests)
+                def action(selected=selected):
+                    for ident in ('carplay','android-auto'):
+                        if ident in launcher.manifests and launcher.prefs.enabled(launcher.manifests[ident]) == selected:
+                            launcher.setup_action(launcher.wizard.plugin, ident)
+            else:
+                action=lambda pid=pid,callback=callback:launcher.setup_action(callback,pid)
+            if step == 2 and pid in ('carplay','android-auto'):
+                selected=launcher.prefs.data['default_plugin'] in ('carplay','android-auto')
             title=m.name if m else 'Home'
             if step==1:
                 y=144+i*68
                 page.button((24,y,696,y+56),'',action,selected)
                 page.label((42,y+7),title,23)
-                requirement=REQUIREMENTS.get(pid,'')
+                requirement='CarPlay / Android Auto dongle, or direct USB Android Auto' if pid in ('carplay','android-auto') else REQUIREMENTS.get(pid,'')
                 page.text((42,y+34),requirement,14)
                 page.text((676,y+28),'Enabled' if selected else 'Disabled',17,anchor='rm')
             else:
@@ -169,7 +188,7 @@ def draw_launcher(launcher):
         else:
             page.text((24,144),'Storage protection is unavailable on this SD card',17)
     if launcher.banner:
-        page.text((24,352 if step==5 else (388 if step not in (1,4) else 400)),page.fit(launcher.banner,672,14),14,fill='#efbd82')
+        page.text((24,352 if step==5 else (388 if step not in (1,4) else 400)),page.fit(launcher.banner,672,14),14,fill='#b8bbc2')
     if step!=5 or not launcher.storage_info['available']:
         page.button((480,416,696,460),'Finish' if step==5 else ('Skip' if step==4 else 'Next'),
                     launcher.setup_finish if step==5 else lambda:launcher.setup_next(1),size=23)

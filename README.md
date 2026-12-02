@@ -104,10 +104,11 @@ from a phone/computer through the local setup page. See [updates](docs/updates.m
 
 Wi-Fi starts off on a fresh install. To set it up, open **Settings → System →
 Wi-Fi → Setup hotspot** and select **Start setup hotspot**. Join the
-**HLauncher-XXXX** hotspot with the device's setup password, then open
-[the setup page](http://192.168.4.1:8080). Sign in as **`hlauncher`** with that
-same device password. The radio's hotspot screen and the SD card's
-`HLAUNCHER-SETUP.txt` show it.
+**HLauncher-XXXX** hotspot with **`ilovevtec1234`**. If setup does not open
+automatically, open [the hotspot setup page](http://192.168.4.1/). On your
+regular network, open [hlauncher.local](http://hlauncher.local/). Choose a
+nearby Wi-Fi network or enter its name manually. The recovery page opens
+without a login.
 
 SSH starts off. Enable it from **Wi-Fi → SSH access** on the radio.
 The initial SSH credentials are **`hlauncher` / `ilovevtec1234`**. Use a trusted
@@ -120,6 +121,7 @@ network and change the SSH password with `passwd`. See [first boot and recovery]
 - [Installing plugins](docs/plugins.md#install-on-the-radio) · [Creating a plugin](docs/plugins.md#author-and-package-a-plugin) · [Building with an AI agent](docs/plugins.md#build-a-plugin-with-an-ai-agent)
 - [Audio and EQ](docs/audio.md) · [Radio controls](docs/radio-buttons.md)
 - [Development and checks](docs/development.md)
+- [Mac desktop simulator](docs/desktop-simulator.md) — run the real UI with simulated radio and phone states
 - [Building images and signed releases](docs/updates.md#build-a-complete-release)
 
 ## Credits and license
